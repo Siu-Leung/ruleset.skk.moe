@@ -1,0 +1,128 @@
+name: Sync Upstream & Compile SRS
+
+on:
+  schedule:
+    # Daily at UTC 20:00 (Beijing Time 04:00)
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-compile
+  cancel-in-progress: false
+
+jobs:
+  sync-and-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Sync rulesets from SukkaLab/ruleset.skk.moe
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/upstream
+
+          cloned=false
+          for i in 1 2 3 4 5; do
+            rm -rf /tmp/upstream
+            if git clone --depth 1 https://github.com/SukkaLab/ruleset.skk.moe.git /tmp/upstream; then
+              cloned=true
+              break
+            fi
+            echo "Clone attempt $i failed, retrying in 15s..."
+            sleep 15
+          done
+
+          if [ "$cloned" != "true" ]; then
+            echo "Failed to clone SukkaLab/ruleset.skk.moe after 5 attempts."
+            exit 1
+          fi
+
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='CNAME' \
+            --exclude='README.md' \
+            --exclude='*.srs' \
+            /tmp/upstream/ ./
+
+          rm -rf /tmp/upstream
+
+      - name: Apply security and compatibility fixes
+        run: |
+          set -euo pipefail
+          # Prevent custom domain conflict if GitHub Pages is enabled
+          rm -f CNAME
+
+          # Avoid downgrading JD URL rewrite from HTTPS to plaintext HTTP
+          if [ -f Modules/sukka_url_rewrite.sgmodule ]; then
+            sed -i 's|http://union\.click\.jd\.com/|https://union.click.jd.com/|g' Modules/sukka_url_rewrite.sgmodule
+          fi
+
+          # Bind internal Clash example controller to localhost instead of 0.0.0.0
+          if [ -f Internal/appprofile.php ]; then
+            sed -i "s|'external-controller' => '0.0.0.0:9090'|'external-controller' => '127.0.0.1:9090'|g" Internal/appprofile.php
+          fi
+
+      - name: Install latest sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SING_BOX_VERSION=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | jq -r '.tag_name | ltrimstr("v")')
+
+          if [ -z "$SING_BOX_VERSION" ] || [ "$SING_BOX_VERSION" = "null" ]; then
+            echo "Failed to resolve latest sing-box version."
+            exit 1
+          fi
+
+          echo "Installing sing-box v${SING_BOX_VERSION}..."
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo mv "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          rm -rf /tmp/sing-box.tar.gz "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64"
+          sing-box version
+
+      - name: Compile sing-box JSON rulesets to SRS
+        run: |
+          set -euo pipefail
+
+          # Remove stale .srs files whose corresponding .json was removed upstream
+          find sing-box -type f -name '*.srs' | while IFS= read -r srs_file; do
+            json_file="${srs_file%.srs}.json"
+            if [ ! -f "$json_file" ]; then
+              echo "Removing stale SRS: $srs_file"
+              rm -f "$srs_file"
+            fi
+          done
+
+          # Compile all sing-box JSON rule-sets into binary .srs files
+          find sing-box -type f -name '*.json' | sort | while IFS= read -r json_file; do
+            srs_file="${json_file%.json}.srs"
+            echo "Compiling: $json_file -> $srs_file"
+            sing-box rule-set compile "$json_file" -o "$srs_file"
+          done
+
+      - name: Commit and push updates
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync upstream rulesets and compile srs [skip ci]"
+            git push
+          else
+            echo "No changes to commit."
+          fi
