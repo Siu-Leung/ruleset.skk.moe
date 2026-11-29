@@ -5,6 +5,11 @@ on:
     # Daily at UTC 20:00 (Beijing Time 04:00)
     - cron: '0 20 * * *'
   workflow_dispatch:
+    inputs:
+      force_sync:
+        description: 'Bypass circuit breaker checks (use only after verifying upstream changes)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,6 +28,8 @@ jobs:
           fetch-depth: 1
 
       - name: Sync rulesets from SukkaLab/ruleset.skk.moe
+        env:
+          FORCE_SYNC: ${{ inputs.force_sync || false }}
         run: |
           set -euo pipefail
           rm -rf /tmp/upstream
@@ -41,6 +48,59 @@ jobs:
           if [ "$cloned" != "true" ]; then
             echo "Failed to clone SukkaLab/ruleset.skk.moe after 5 attempts."
             exit 1
+          fi
+
+          if [ "$FORCE_SYNC" != "true" ]; then
+            echo "Running circuit breaker checks on upstream..."
+
+            # 1. Core ruleset files must exist and be non-empty
+            for core_file in \
+              Clash/non_ip/global.txt \
+              Clash/domainset/reject.txt \
+              List/non_ip/global.conf \
+              sing-box/non_ip/global.json \
+              sing-box/domainset/reject.json; do
+              if [ ! -s "/tmp/upstream/$core_file" ]; then
+                echo "Circuit breaker tripped: missing or empty core file $core_file"
+                exit 1
+              fi
+            done
+
+            # 2. Relative file count (<= 20% drop) and total size (<= 50% drop) checks
+            check_dir() {
+              local dir="$1"
+              local pattern="$2"
+              local local_count upstream_count local_bytes upstream_bytes
+
+              local_count=$(find "./$dir" -type f -name "$pattern" | wc -l)
+              upstream_count=$(find "/tmp/upstream/$dir" -type f -name "$pattern" | wc -l)
+              local_bytes=$(find "./$dir" -type f -name "$pattern" -exec stat -c%s {} + | awk '{s+=$1} END {print s+0}')
+              upstream_bytes=$(find "/tmp/upstream/$dir" -type f -name "$pattern" -exec stat -c%s {} + | awk '{s+=$1} END {print s+0}')
+
+              echo "[$dir] files: $local_count -> $upstream_count | bytes: $local_bytes -> $upstream_bytes"
+
+              if [ "$upstream_count" -eq 0 ] || [ "$upstream_bytes" -eq 0 ]; then
+                echo "Circuit breaker tripped: upstream $dir is empty."
+                exit 1
+              fi
+
+              if [ "$local_count" -gt 0 ] && [ $((upstream_count * 100)) -lt $((local_count * 80)) ]; then
+                echo "Circuit breaker tripped: $dir file count dropped by >20% ($local_count -> $upstream_count)."
+                exit 1
+              fi
+
+              if [ "$local_bytes" -gt 0 ] && [ $((upstream_bytes * 100)) -lt $((local_bytes * 50)) ]; then
+                echo "Circuit breaker tripped: $dir total size dropped by >50% ($local_bytes -> $upstream_bytes)."
+                exit 1
+              fi
+            }
+
+            check_dir "Clash" "*.txt"
+            check_dir "List" "*.conf"
+            check_dir "sing-box" "*.json"
+            check_dir "Surfboard" "*.conf"
+          else
+            echo "WARNING: force_sync=true, bypassing circuit breaker checks."
           fi
 
           rsync -a --delete \
